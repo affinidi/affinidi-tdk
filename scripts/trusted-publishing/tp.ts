@@ -33,7 +33,7 @@
  * Config (overridable via env):
  *   TP_REPO         default: affinidi/affinidi-tdk
  *   TP_WORKFLOW     default: nx-release.yaml   (basename inside .github/workflows)
- *   TP_ENVIRONMENT  default: main
+ *   TP_ENVIRONMENT  default: publish
  *   TP_REGISTRY     default: https://registry.npmjs.org
  *   TP_PERMISSION   default: allow-publish  (or allow-stage-publish)
  *
@@ -88,7 +88,7 @@ type Permission = 'allow-publish' | 'allow-stage-publish';
 const CFG = {
   repo: process.env.TP_REPO || 'affinidi/affinidi-tdk',
   workflow: process.env.TP_WORKFLOW || 'nx-release.yaml',
-  environment: process.env.TP_ENVIRONMENT || 'main',
+  environment: process.env.TP_ENVIRONMENT || 'publish',
   registry: process.env.TP_REGISTRY || 'https://registry.npmjs.org',
   permission: (process.env.TP_PERMISSION as Permission) || 'allow-publish',
 };
