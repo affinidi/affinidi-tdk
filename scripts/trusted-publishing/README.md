@@ -174,7 +174,8 @@ or if the tagged commit is not on `main`. Start one run per package: each
 package has its own concurrency group, so the runs do not cancel each other.
 
 A run from `main` is different. It builds the current `main` code and publishes
-it under the version you give, so use it only when that is what you want.
+it under the version you give, so use it only when that is what you want. If you
+leave **version** empty, it publishes the version in `main`'s `package.json`.
 
 ## Recommended rollout
 
