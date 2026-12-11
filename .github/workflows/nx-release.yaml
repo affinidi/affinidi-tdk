@@ -74,8 +74,12 @@ jobs:
         uses: tschm/token-mint-action@eef668ab210066f42abfe3f2af4e03ec24f30089 # v1.0.3
 
       - name: Install gpg secret key for java Maven
+        env:
+          # From the environment, not ${{ }} in the script, so the key never
+          # becomes part of the script text.
+          MAVEN_GPG_SECRET_KEY: ${{ secrets.MAVEN_GPG_SECRET_KEY }}
         run: |
-          echo "${{ secrets.MAVEN_GPG_SECRET_KEY }}" | gpg --batch --import
+          printf '%s\n' "$MAVEN_GPG_SECRET_KEY" | gpg --batch --import
           gpg --list-secret-keys --keyid-format LONG
 
       - name: Set up JDK for deploy to Sonatype
