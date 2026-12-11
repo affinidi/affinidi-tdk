@@ -6,8 +6,9 @@ short-lived, workflow-scoped credentials and get automatic provenance.
 
 Publishing is **decoupled**: `semantic-release` only creates the version git
 tag, and dedicated **tag-triggered jobs** in `nx-release.yaml` run the actual
-OIDC publish (`publish-npm` for plain-TS clients + the jsii `common` package,
-`publish-jsii` for the publib packages `iota-core` / `auth-provider`).
+OIDC publish, each as a build job and a publish job (`build-npm` / `publish-npm`
+for plain-TS clients + the jsii `common` package, `build-jsii` / `publish-jsii`
+for the publib packages `iota-core` / `auth-provider`).
 
 `scripts/trusted-publishing/tp.ts` discovers every npm package and keeps them
 configured for this flow. Because it is discovery-driven, **new packages are
@@ -38,16 +39,21 @@ npm CLI ever runs, so instead of publishing inline we split releasing in two:
   `npmPublish: false` (plain-TS + `common`) or with no exec `publishCmd`
   (`iota-core` / `auth-provider`), so it only creates and pushes the version
   tag `@affinidi-tdk/<name>-v<version>`.
-- **Publishing (tag-triggered jobs).** Pushing that tag triggers:
-  - `publish-npm` — builds and `npm publish`es the plain-TS clients + the jsii
-    `common` package via the npm CLI's **native OIDC** exchange.
-  - `publish-jsii` — builds with `jsii-pacmak` and publishes `iota-core` /
-    `auth-provider` to **npm** (`publib`, `NPM_TRUSTED_PUBLISHER=true`) and
-    **PyPI** (twine + a short-lived minted token).
-- Both publish jobs run in the same workflow file and `environment: main`, so
-  the npm/PyPI trusted-publisher claims match with no extra configuration.
-- The workflow runs on Node 24 (npm >= 11.5.1, required for OIDC) with
-  `id-token: write` and passes no `NPM_TOKEN`/`NODE_AUTH_TOKEN`.
+- **Publishing (tag-triggered jobs).** Pushing that tag triggers two pairs:
+  - `build-npm` builds and packs the plain-TS clients + the jsii `common`
+    package; `publish-npm` then `npm publish`es that tarball via the npm CLI's
+    **native OIDC** exchange.
+  - `build-jsii` builds `iota-core` / `auth-provider` with `jsii-pacmak`;
+    `publish-jsii` then uploads `dist/python` to **PyPI** (twine + a short-lived
+    minted token) and `dist/js` to **npm** (native OIDC).
+- The build jobs install dependencies and build with no `id-token`. The publish
+  jobs only upload what the build jobs made, with lifecycle scripts off, so no
+  dependency code runs while a publish token can be minted.
+- Both publish jobs run in `environment: publish`. Each package's npm trusted
+  publisher, and the `iota-core` PyPI trusted publisher, must name that
+  environment (see the registration section).
+- The publish jobs run on Node 24 (npm >= 11.5.1, required for OIDC) with
+  `id-token: write` and pass no `NPM_TOKEN`/`NODE_AUTH_TOKEN`.
 - `tp:check` runs on every PR (`nx-branch.yaml`) and fails if a package is not
   tag-only or isn't covered by a publish job guard.
 
@@ -69,9 +75,16 @@ npm logout                # IMPORTANT: revoke the login token afterwards
 ```
 
 Each package is registered with:
-`repository=affinidi/affinidi-tdk`, `file=nx-release.yaml`, `environment=main`,
+`repository=affinidi/affinidi-tdk`, `file=nx-release.yaml`, `environment=publish`,
 `permission=publish` (CI may `npm publish` directly, matching our auto-release
 from `main`).
+
+**Moving from `environment=main`.** Packages registered before the publish jobs
+moved to the `publish` environment name `main`. After `tp:trust` registers
+`publish`, remove each package's trusted publisher that still names `main` on
+npmjs.com, and switch the `iota-core` PyPI trusted publisher to `publish`. Old
+release tags still carry the old workflow, which publishes from `main`; once
+`main` is no longer trusted, those tags cannot publish.
 
 **About 2FA:** `npm trust` is a write operation, so npm requires two-factor
 authentication. The script runs npm with an inherited terminal, so just complete
@@ -161,7 +174,8 @@ or if the tagged commit is not on `main`. Start one run per package: each
 package has its own concurrency group, so the runs do not cancel each other.
 
 A run from `main` is different. It builds the current `main` code and publishes
-it under the version you give, so use it only when that is what you want.
+it under the version you give, so use it only when that is what you want. If you
+leave **version** empty, it publishes the version in `main`'s `package.json`.
 
 ## Recommended rollout
 
@@ -177,7 +191,7 @@ it under the version you give, so use it only when that is what you want.
 1. Add the package with a `semantic-release` target (plain-TS: use the
    `@semantic-release/npm` plugin; jsii: use publib `publish-npm`).
 2. `npm run tp:normalize` to make it tag-only, and add its path to the matching
-   publish job guard in `nx-release.yaml` (`publish-npm`, or `publish-jsii` for
+   build job guard in `nx-release.yaml` (`build-npm`, or `build-jsii` for
    publib packages). Commit both.
 3. `npm run tp:trust -- --only @affinidi-tdk/<name>` as an org owner, then
    `npm logout`.
