@@ -137,6 +137,32 @@ automation tokens bypass 2FA). Trusted publishers keep working after this,
 because they authenticate with OIDC, not tokens. Do this only **after** you've
 verified an OIDC publish succeeds, then revoke the old `NPM_TOKEN`.
 
+## Re-publish a version
+
+If a publish job fails after the release job pushed the tag, run the workflow
+again from that tag. It rebuilds the tagged commit and publishes the version in
+the tag.
+
+1. In Actions, open **release** and choose **Run workflow**.
+2. Under **Use workflow from**, open the **Tags** tab and pick the tag, for
+   example `@affinidi-tdk/iota-core-v2.0.0`.
+3. Set **package** to the package in the tag (`@affinidi-tdk/iota-core`) and
+   leave **version** empty.
+
+From the CLI:
+
+```sh
+gh workflow run nx-release.yaml --ref '@affinidi-tdk/iota-core-v2.0.0' \
+  -f package=@affinidi-tdk/iota-core
+```
+
+The run stops with an error if the package or version does not match the tag,
+or if the tagged commit is not on `main`. Start one run per package: each
+package has its own concurrency group, so the runs do not cancel each other.
+
+A run from `main` is different. It builds the current `main` code and publishes
+it under the version you give, so use it only when that is what you want.
+
 ## Recommended rollout
 
 1. Merge this PR (workflow + tag-only config).
