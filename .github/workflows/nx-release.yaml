@@ -32,12 +32,12 @@ jobs:
     steps:
       - name: Generate token from app token #https://github.com/tibdex/github-app-token
         id: generate_token
-        uses: tibdex/github-app-token@v2
+        uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2.1.0
         with:
           app_id: ${{ secrets.RELEASE_BOT_APP_ID }}
           private_key: ${{ secrets.RELEASE_BOT_PKEY }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           token: ${{ steps.generate_token.outputs.token }}
@@ -47,19 +47,19 @@ jobs:
           git config user.name "${GITHUB_ACTOR}"
           git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
       # Setup cache, npm
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           # npm trusted publishing (OIDC) requires npm CLI >= 11.5.1, which ships with Node 24.
           node-version: '^24.22.1'
           cache: 'npm'
 
       - name: Set up Python
-        uses: actions/setup-python@v3
+        uses: actions/setup-python@3542bca2639a428e1796aaa6a2ffef0c0f575566 # v3.1.4
         with:
           python-version: '3.x'
 
       - name: Setup Flutter SDK
-        uses: flutter-actions/setup-flutter@v4
+        uses: flutter-actions/setup-flutter@6e2468fd827c4a7337cd4b835a6049b78bc0bd1f # v4.4
         with:
           channel: stable
           version: 3.27.0
@@ -71,7 +71,7 @@ jobs:
 
       - name: Mint pypi token
         id: mint
-        uses: tschm/token-mint-action@v1.0.3
+        uses: tschm/token-mint-action@eef668ab210066f42abfe3f2af4e03ec24f30089 # v1.0.3
 
       - name: Install gpg secret key for java Maven
         run: |
@@ -79,7 +79,7 @@ jobs:
           gpg --list-secret-keys --keyid-format LONG
 
       - name: Set up JDK for deploy to Sonatype
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: 'corretto'
           java-version: 21
@@ -107,6 +107,90 @@ jobs:
           POETRY_PYPI_TOKEN_PYPI: ${{ steps.mint.outputs.api-token }}
           BASE_SHA: ${{ github.event.before }}
 
+  # Checks a publish request once, for both publish jobs below.
+  resolve:
+    # Defence in depth, not a boundary on its own: this file runs from the same
+    # commit as the run, so whoever controls that commit can change it. What
+    # holds is the main environment's deployment policy and the tag ruleset.
+    # Any run that should not publish fails in this job with a message, rather
+    # than skipping both publish jobs without one.
+    if: >-
+      github.repository == 'affinidi/affinidi-tdk' &&
+      (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.pkg.outputs.name }}
+      version: ${{ steps.pkg.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A tag can point at any commit. Publish only what is already on main.
+      - name: Require the commit to be on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::commit $GITHUB_SHA is not on main"
+            exit 1
+          }
+
+      - name: Resolve package and version
+        id: pkg
+        env:
+          # Dispatch inputs and tag names are untrusted text. Read them from the
+          # environment; never paste them into the script with ${{ }}.
+          INPUT_PACKAGE: ${{ inputs.package }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          NAME_RE='^@affinidi-tdk/[a-z0-9][a-z0-9.-]*$'
+          SEMVER='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'
+          # @affinidi-tdk/<name>-v<version>. The version starts at the "-v"
+          # followed by a semantic version, so a pre-release such as
+          # -v1.0.0-validate.1 keeps its own "-v".
+          TAG_RE="^(@affinidi-tdk/[a-z0-9][a-z0-9.-]*)-v(${SEMVER})\$"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            # A release tag, pushed or dispatched, names the package and version.
+            if [[ ! "$GITHUB_REF_NAME" =~ $TAG_RE ]]; then
+              echo "::error::tag must be @affinidi-tdk/<name>-v<semantic version>"
+              exit 1
+            fi
+            NAME="${BASH_REMATCH[1]}"
+            VERSION="${BASH_REMATCH[2]}"
+            # A dispatch on a tag re-publishes that tag, so the inputs must agree.
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              if [ "$INPUT_PACKAGE" != "$NAME" ]; then
+                echo "::error::the package input does not match the tag"
+                exit 1
+              fi
+              if [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "$VERSION" ]; then
+                echo "::error::the version input does not match the tag"
+                exit 1
+              fi
+            fi
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            # A dispatch on main publishes main's code under the given version.
+            NAME="$INPUT_PACKAGE"
+            VERSION="$INPUT_VERSION"
+          else
+            echo "::error::dispatch from main, or from a release tag to re-publish it"
+            exit 1
+          fi
+          # Whole-string checks: bash =~ anchors to the whole value, so a newline
+          # cannot add a second line to GITHUB_OUTPUT the way a grep check would.
+          if [[ ! "$NAME" =~ $NAME_RE ]]; then
+            echo "::error::package must be @affinidi-tdk/<name>"
+            exit 1
+          fi
+          if [[ -n "$VERSION" && ! "$VERSION" =~ ^${SEMVER}$ ]]; then
+            echo "::error::version must be a semantic version"
+            exit 1
+          fi
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
   # Native npm trusted publishing (OIDC).
   #
   # The release job above runs semantic-release with `npmPublish: false` for the
@@ -117,44 +201,37 @@ jobs:
   # file and `environment: main`, so the OIDC claims match the existing npm
   # trusted-publisher configuration (file: nx-release.yaml, environment: main).
   publish-npm:
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || github.event_name == 'workflow_dispatch'
+    # Runs only after the resolve job accepts the request.
+    needs: resolve
     runs-on: ubuntu-latest
     environment: main
-    concurrency: publish-${{ github.ref }}
+    # One group per ref and package, so dispatches from main for several
+    # packages queue side by side instead of cancelling each other.
+    concurrency: publish-${{ github.ref }}-${{ inputs.package }}
     permissions:
       contents: read
       id-token: write # required for npm trusted publishing (OIDC)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          # Publish jobs never push; keep the token out of .git/config.
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           # npm trusted publishing (OIDC) requires npm CLI >= 11.5.1, which ships with Node 24.
           node-version: '^24.22.1'
           cache: 'npm'
 
-      - name: Resolve package and version
-        id: pkg
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            NAME='${{ inputs.package }}'
-            VERSION='${{ inputs.version }}'
-          else
-            REF="${GITHUB_REF_NAME}" # e.g. @affinidi-tdk/iota-browser-v1.25.3
-            VERSION="${REF##*-v}"
-            NAME="${REF%-v${VERSION}}"
-          fi
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - run: npm ci
 
       - name: Resolve project root
         id: root
+        env:
+          PKG_NAME: ${{ needs.resolve.outputs.name }}
         run: |
-          ROOT=$(npx nx show project "${{ steps.pkg.outputs.name }}" --json \
+          ROOT=$(npx nx show project "$PKG_NAME" --json \
             | node -e 'let s="";process.stdin.on("data",d=>{s+=d}).on("end",()=>{process.stdout.write(JSON.parse(s).root||"")})')
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           # @semantic-release/npm packages publish here via `npm publish` (native OIDC):
@@ -167,13 +244,17 @@ jobs:
           esac
 
       - name: Set version from tag
-        if: steps.root.outputs.publish == 'true' && steps.pkg.outputs.version != ''
+        if: steps.root.outputs.publish == 'true' && needs.resolve.outputs.version != ''
         working-directory: ${{ steps.root.outputs.root }}
-        run: npm version "${{ steps.pkg.outputs.version }}" --no-git-tag-version --allow-same-version
+        env:
+          PKG_VERSION: ${{ needs.resolve.outputs.version }}
+        run: npm version "$PKG_VERSION" --no-git-tag-version --allow-same-version
 
       - name: Build
         if: steps.root.outputs.publish == 'true'
-        run: npx nx build "${{ steps.pkg.outputs.name }}"
+        env:
+          PKG_NAME: ${{ needs.resolve.outputs.name }}
+        run: npx nx build "$PKG_NAME"
 
       - name: Publish to npm (trusted publishing / OIDC)
         if: steps.root.outputs.publish == 'true'
@@ -190,44 +271,37 @@ jobs:
   # the same workflow file and `environment: main` means both the npm and PyPI trusted-
   # publisher claims match the existing configuration.
   publish-jsii:
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || github.event_name == 'workflow_dispatch'
+    # Runs only after the resolve job accepts the request.
+    needs: resolve
     runs-on: ubuntu-latest
     environment: main
-    concurrency: publish-jsii-${{ github.ref }}
+    # One group per ref and package, so dispatches from main for several
+    # packages queue side by side instead of cancelling each other.
+    concurrency: publish-jsii-${{ github.ref }}-${{ inputs.package }}
     permissions:
       contents: read
       id-token: write # required for npm and PyPI trusted publishing (OIDC)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          # Publish jobs never push; keep the token out of .git/config.
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           # npm trusted publishing (OIDC) requires npm CLI >= 11.5.1, which ships with Node 24.
           node-version: '^24.22.1'
           cache: 'npm'
 
-      - name: Resolve package and version
-        id: pkg
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            NAME='${{ inputs.package }}'
-            VERSION='${{ inputs.version }}'
-          else
-            REF="${GITHUB_REF_NAME}" # e.g. @affinidi-tdk/iota-core-v1.2.3
-            VERSION="${REF##*-v}"
-            NAME="${REF%-v${VERSION}}"
-          fi
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - run: npm ci
 
       - name: Resolve project root
         id: root
+        env:
+          PKG_NAME: ${{ needs.resolve.outputs.name }}
         run: |
-          ROOT=$(npx nx show project "${{ steps.pkg.outputs.name }}" --json \
+          ROOT=$(npx nx show project "$PKG_NAME" --json \
             | node -e 'let s="";process.stdin.on("data",d=>{s+=d}).on("end",()=>{process.stdout.write(JSON.parse(s).root||"")})')
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           # Only the publib packages (npm + PyPI) publish here. Everything else is a
@@ -239,7 +313,7 @@ jobs:
 
       - name: Set up Python
         if: steps.root.outputs.publish == 'true'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.x'
 
@@ -250,16 +324,20 @@ jobs:
       - name: Mint pypi token
         id: mint
         if: steps.root.outputs.publish == 'true'
-        uses: tschm/token-mint-action@v1.0.3
+        uses: tschm/token-mint-action@eef668ab210066f42abfe3f2af4e03ec24f30089 # v1.0.3
 
       - name: Set version from tag
-        if: steps.root.outputs.publish == 'true' && steps.pkg.outputs.version != ''
+        if: steps.root.outputs.publish == 'true' && needs.resolve.outputs.version != ''
         working-directory: ${{ steps.root.outputs.root }}
-        run: npm version "${{ steps.pkg.outputs.version }}" --no-git-tag-version --allow-same-version
+        env:
+          PKG_VERSION: ${{ needs.resolve.outputs.version }}
+        run: npm version "$PKG_VERSION" --no-git-tag-version --allow-same-version
 
       - name: Package (jsii-pacmak)
         if: steps.root.outputs.publish == 'true'
-        run: npx nx package "${{ steps.pkg.outputs.name }}"
+        env:
+          PKG_NAME: ${{ needs.resolve.outputs.name }}
+        run: npx nx package "$PKG_NAME"
 
       - name: Publish to npm + PyPI (trusted publishing / OIDC)
         if: steps.root.outputs.publish == 'true'
