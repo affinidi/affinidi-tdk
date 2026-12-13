@@ -13,7 +13,7 @@ on:
         required: true
         type: string
       version:
-        description: 'Version to publish (optional; defaults to package.json version)'
+        description: 'Version to publish (optional; on main it must equal package.json, on a tag the tag)'
         required: false
         type: string
 
@@ -175,7 +175,8 @@ jobs:
               fi
             fi
           elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            # A dispatch on main publishes main's code under the given version.
+            # A dispatch on main publishes main's code under the version main's
+            # package.json declares (checked below).
             NAME="$INPUT_PACKAGE"
             VERSION="$INPUT_VERSION"
           else
@@ -191,6 +192,22 @@ jobs:
           if [[ -n "$VERSION" && ! "$VERSION" =~ ^${SEMVER}$ ]]; then
             echo "::error::version must be a semantic version"
             exit 1
+          fi
+          # A dispatch on main cannot choose a version: it may only publish the
+          # one main's package.json declares for the package. A new version
+          # comes from a release tag. Exactly one package.json may carry the
+          # name; anything else stops the run.
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            DECLARED=$(git ls-files -z -- '*package.json' \
+              | xargs -0 -r jq -r --arg name "$NAME" 'select(.name == $name) | .version // ""')
+            if [ -z "$DECLARED" ] || [[ "$DECLARED" == *$'\n'* ]]; then
+              echo "::error::no single package.json on main declares $NAME with a version"
+              exit 1
+            fi
+            if [ -n "$VERSION" ] && [ "$VERSION" != "$DECLARED" ]; then
+              echo "::error::version $VERSION does not match $DECLARED in package.json on main"
+              exit 1
+            fi
           fi
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
