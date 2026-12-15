@@ -119,8 +119,9 @@ single package non-interactively, pass a fresh code:
 in ~30s, so `--otp` is only practical with `--only`). Any packages that fail
 (e.g. a cancelled/expired OTP) are listed at the end with a ready-to-run
 re-invocation; packages already registered for the configured environment are
-skipped, so re-running is safe. A package registered for another environment
-fails until that entry is revoked (see the move from `main` above).
+skipped, so re-running is safe. A package that trusts another publisher (for
+example `environment=main`) is not changed: `tp:trust` lists it as failed with
+the id to revoke (see the move from `main` above).
 
 > **Which npm is used?** `@semantic-release/npm` vendors an older `npm` under
 > `node_modules/.bin`, which `npm run` puts first on `PATH`. The script

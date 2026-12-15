@@ -447,26 +447,61 @@ function gte(a: string, b: string): boolean {
   return true;
 }
 
-function alreadyTrusted(name: string): boolean {
-  const res = npm(['trust', 'list', name, '--json', '--registry', CFG.registry], { capture: true });
-  if (res.status !== 0) return false;
-  let data: any;
+type TrustEntry = Record<string, unknown>;
+
+/**
+ * Parses `npm trust list --json`. npm 11 prints one pretty-printed object per
+ * entry, separated by blank lines; an array or a `{ trustedPublishers }` /
+ * `{ publishers }` wrapper is accepted too. Anything unreadable gives [].
+ */
+function parseTrustList(stdout: string): TrustEntry[] {
+  const text = stdout.trim();
+  if (!text) return [];
+  let chunks: unknown[];
   try {
-    data = JSON.parse(res.stdout || '[]');
+    chunks = [JSON.parse(text)];
   } catch {
-    return false;
+    try {
+      chunks = text
+        .split(/\n\s*\n/)
+        .filter((chunk) => chunk.trim())
+        .map((chunk) => JSON.parse(chunk));
+    } catch {
+      return [];
+    }
   }
-  const list: unknown[] = Array.isArray(data)
-    ? data
-    : data?.trustedPublishers || data?.publishers || [];
-  return list.some((t) => {
-    const s = JSON.stringify(t).toLowerCase();
-    return (
-      s.includes(CFG.repo.toLowerCase()) &&
-      s.includes(CFG.workflow.toLowerCase()) &&
-      (!CFG.environment || s.includes(CFG.environment.toLowerCase()))
-    );
-  });
+  return chunks
+    .flatMap((chunk: any) =>
+      Array.isArray(chunk)
+        ? chunk
+        : Array.isArray(chunk?.trustedPublishers)
+          ? chunk.trustedPublishers
+          : Array.isArray(chunk?.publishers)
+            ? chunk.publishers
+            : [chunk],
+    )
+    .filter((entry): entry is TrustEntry => typeof entry === 'object' && entry !== null);
+}
+
+/**
+ * Whether `entry` is the trusted publisher this script registers. The fields
+ * are compared exactly: a substring match on the whole entry could find
+ * `publish` in another field and take a package that trusts `main` as done.
+ */
+function isConfiguredPublisher(entry: TrustEntry): boolean {
+  const lower = (value: unknown) => String(value ?? '').toLowerCase();
+  const file = lower(entry.file).split('/').pop();
+  return (
+    lower(entry.repository) === CFG.repo.toLowerCase() &&
+    file === CFG.workflow.toLowerCase() &&
+    (!CFG.environment || lower(entry.environment) === CFG.environment.toLowerCase())
+  );
+}
+
+function trustedPublishers(name: string): TrustEntry[] {
+  const res = npm(['trust', 'list', name, '--json', '--registry', CFG.registry], { capture: true });
+  if (res.status !== 0) return [];
+  return parseTrustList(res.stdout || '');
 }
 
 function cmdTrust(pkgs: NpmPackage[], flags: Flags): void {
@@ -495,9 +530,21 @@ function cmdTrust(pkgs: NpmPackage[], flags: Flags): void {
   let skipped = 0;
   const failed: string[] = [];
   for (const p of pkgs) {
-    if (!flags.dryRun && alreadyTrusted(p.name)) {
+    const existing = flags.dryRun ? [] : trustedPublishers(p.name);
+    if (existing.some(isConfiguredPublisher)) {
       console.log(`= ${p.name} already has this trusted publisher, skipping`);
       skipped++;
+      continue;
+    }
+    // npm keeps one trusted publisher per package, so another one (for
+    // example environment=main) must be revoked before this one can be added.
+    if (existing.length > 0) {
+      const ids = existing.map((entry) => String(entry.id ?? '?')).join(', ');
+      console.error(
+        `\u001b[31m! ${p.name} trusts another publisher (id ${ids}). Revoke it first: ` +
+          `npm trust revoke ${p.name} --id <id>\u001b[0m`,
+      );
+      failed.push(p.name);
       continue;
     }
     const args = [
