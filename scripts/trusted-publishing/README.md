@@ -80,11 +80,35 @@ Each package is registered with:
 from `main`).
 
 **Moving from `environment=main`.** Packages registered before the publish jobs
-moved to the `publish` environment name `main`. After `tp:trust` registers
-`publish`, remove each package's trusted publisher that still names `main` on
-npmjs.com, and switch the `iota-core` PyPI trusted publisher to `publish`. Old
-release tags still carry the old workflow, which publishes from `main`; once
-`main` is no longer trusted, those tags cannot publish.
+moved to the `publish` environment name `main`. npm allows **one** trusted
+publisher per package, so `tp:trust` cannot add `publish` next to `main`: for an
+already-registered package it fails. The move is a cutover, done in one sitting
+with nothing released in between:
+
+1. **Before:** a repo admin creates the `publish` environment with custom
+   deployment rules: branch `main` and tag `@affinidi-tdk/*-v*` only. Do not
+   copy `main`'s rules, which also allow tag `**`. If `publish` does not exist
+   when the workflow first uses it, GitHub creates it with no protection, and
+   that is the environment the registries would trust.
+2. **Pause releases:** hold merges to `main`, check no `nx-release.yaml` run is
+   in progress, then `gh workflow disable nx-release.yaml`.
+3. Merge the change that moves the publish jobs to `publish`.
+4. **npm** (org owner): for each package, `npm trust list <pkg>` to find the id
+   of the `main` entry, then `npm trust revoke <pkg> --id <id>`. Then
+   `TP_ENVIRONMENT=publish npm run tp:trust`, and check with `npm trust list`
+   that each package has one entry, naming `publish`.
+5. **PyPI** (owner of `affinidi_tdk_iota_core`): add a GitHub publisher with
+   environment `publish`, then remove the one naming `main`. PyPI allows
+   several, so add before you remove.
+6. **Resume:** `gh workflow enable nx-release.yaml`, then lift the merge hold.
+
+**The 8 `clients/python/*` PyPI publishers stay on `main`.** The `release` job
+runs in `environment: main` and publishes them with `poetry publish`, using the
+token it mints from PyPI. Moving them to `publish` breaks that mint, and the
+next push to `main` then tags nothing.
+
+Old release tags still carry the old workflow, which publishes from `main`; once
+`main` is no longer trusted on npm, those tags cannot publish.
 
 **About 2FA:** `npm trust` is a write operation, so npm requires two-factor
 authentication. The script runs npm with an inherited terminal, so just complete
@@ -94,7 +118,9 @@ single package non-interactively, pass a fresh code:
 `npm run tp:trust -- --only @affinidi-tdk/<name> --otp 123456` (OTP codes expire
 in ~30s, so `--otp` is only practical with `--only`). Any packages that fail
 (e.g. a cancelled/expired OTP) are listed at the end with a ready-to-run
-re-invocation; already-configured packages are skipped, so re-running is safe.
+re-invocation; packages already registered for the configured environment are
+skipped, so re-running is safe. A package registered for another environment
+fails until that entry is revoked (see the move from `main` above).
 
 > **Which npm is used?** `@semantic-release/npm` vendors an older `npm` under
 > `node_modules/.bin`, which `npm run` puts first on `PATH`. The script
