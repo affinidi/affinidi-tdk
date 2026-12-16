@@ -69,7 +69,7 @@ npm silently omits them and the registry rejects the request). Run once
 npm i -g npm@latest       # ensure your npm is >= 12 (check with: npm -v)
 npm login                 # as an @affinidi-tdk owner
 npm run tp:trust          # registers every package with `publish` permission
-# preview first if you like:
+# preview first if you like (reads each package's current publisher, changes nothing):
 npm run tp:trust -- --dry-run
 npm logout                # IMPORTANT: revoke the login token afterwards
 ```
@@ -90,8 +90,12 @@ with nothing released in between:
    copy `main`'s rules, which also allow tag `**`. If `publish` does not exist
    when the workflow first uses it, GitHub creates it with no protection, and
    that is the environment the registries would trust.
-2. **Pause releases:** hold merges to `main`, check no `nx-release.yaml` run is
-   in progress, then `gh workflow disable nx-release.yaml`.
+2. **Pause releases:** hold merges to `main`, then
+   `gh workflow disable nx-release.yaml` so no new run starts. Then check that
+   no run is left queued, waiting or in progress, and wait for any that is:
+   `gh run list --workflow nx-release.yaml --limit 50 --json status,url --jq '.[] | select(.status != "completed")'`
+   must print nothing. A run that starts after the npm revokes fails to
+   publish, and its tag then needs a re-publish.
 3. Merge the change that moves the publish jobs to `publish`.
 4. **npm** (org owner): for each package, `npm trust list <pkg>` to find the id
    of the `main` entry, then `npm trust revoke <pkg> --id <id>`. Then
@@ -120,8 +124,9 @@ in ~30s, so `--otp` is only practical with `--only`). Any packages that fail
 (e.g. a cancelled/expired OTP) are listed at the end with a ready-to-run
 re-invocation; packages already registered for the configured environment are
 skipped, so re-running is safe. A package that trusts another publisher (for
-example `environment=main`) is not changed: `tp:trust` lists it as failed with
-the id to revoke (see the move from `main` above).
+example `environment=main`), or this publisher with other permissions, is not
+changed: `tp:trust` lists it as failed with the id to revoke (see the move from
+`main` above).
 
 > **Which npm is used?** `@semantic-release/npm` vendors an older `npm` under
 > `node_modules/.bin`, which `npm run` puts first on `PATH`. The script
@@ -135,7 +140,9 @@ the id to revoke (see the move from `main` above).
 grant `stage publish` instead. CI then only *stages* a release and a maintainer
 must promote it with 2FA (via the CLI or npmjs.com) before it goes public. This
 changes the release flow (publishes no longer happen automatically on merge), so
-only use it if you want mandatory human approval per release.
+only use it if you want mandatory human approval per release. A package that
+already trusts this publisher with `publish` is listed as failed with its id:
+revoke that entry, then run `tp:trust -- --stage` again.
 
 ### Log out when you're done (important)
 
@@ -207,11 +214,13 @@ with an error. A new version comes from a release tag, not from a run on `main`.
 
 ## Recommended rollout
 
-1. Merge this PR (workflow + tag-only config).
-2. Run `npm run tp:trust` as an org owner (npm >= 12) to register all packages,
-   then `npm logout` to revoke the login token.
-3. Trigger a release and confirm packages publish via OIDC (provenance badge appears).
-4. Harden per package on npmjs.com: **"Require two-factor authentication and
+1. Do the cutover in **Moving from `environment=main`** above, in that order:
+   create `publish`, pause releases, merge, move the npm and PyPI publishers,
+   resume. Do not merge first and register later: the first tag push would
+   create `publish` with no rules, and `tp:trust` fails for every package that
+   still trusts `main`. Run `npm logout` once `tp:trust` succeeds.
+2. Trigger a release and confirm packages publish via OIDC (provenance badge appears).
+3. Harden per package on npmjs.com: **"Require two-factor authentication and
    disallow tokens"** (see above), then revoke the old `NPM_TOKEN` automation token.
 
 ## Adding a new package later
