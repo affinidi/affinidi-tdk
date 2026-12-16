@@ -115,7 +115,7 @@ jobs:
   resolve:
     # Defence in depth, not a boundary on its own: this file runs from the same
     # commit as the run, so whoever controls that commit can change it. What
-    # holds is the main environment's deployment policy and the tag ruleset.
+    # holds is the publish environment's deployment policy and the tag ruleset.
     # Any run that should not publish fails in this job with a message, rather
     # than skipping both publish jobs without one.
     if: >-
@@ -220,8 +220,8 @@ jobs:
   # build-npm installs and builds with no publishing rights and hands over one
   # tarball; publish-npm uploads that tarball with the npm CLI's own OIDC
   # exchange. No dependency install or build script runs while id-token is
-  # granted. publish-npm runs in `environment: main`, so the OIDC claims match the
-  # existing npm trusted publishers (file: nx-release.yaml, environment: main).
+  # granted. publish-npm runs in the `publish` environment, so each package's npm
+  # trusted publisher must name it (file: nx-release.yaml, environment: publish).
   build-npm:
     # Runs only after the resolve job accepts the request.
     needs: resolve
@@ -294,7 +294,7 @@ jobs:
     needs: [resolve, build-npm]
     if: needs.build-npm.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    environment: main
+    environment: publish
     # One group per package, so a tag push and a re-publish of the same tag wait
     # for each other, and runs for different packages go side by side.
     concurrency: publish-npm-${{ needs.resolve.outputs.name }}
@@ -330,8 +330,8 @@ jobs:
   # jsii-pacmak with no publishing rights, which builds dist/js and dist/python;
   # publish-jsii uploads both. twine sends the Python dist with a short-lived token
   # minted from PyPI's OIDC trusted publishing, and the npm CLI publishes the
-  # tarball with its own OIDC exchange. publish-jsii runs in `environment: main`,
-  # which both registries' trusted publishers name.
+  # tarball with its own OIDC exchange. Both registries' trusted publishers must
+  # name the `publish` environment.
   build-jsii:
     # Runs only after the resolve job accepts the request.
     needs: resolve
@@ -397,7 +397,7 @@ jobs:
     needs: [resolve, build-jsii]
     if: needs.build-jsii.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    environment: main
+    environment: publish
     # One group per package, so a tag push and a re-publish of the same tag wait
     # for each other, and runs for different packages go side by side.
     concurrency: publish-jsii-${{ needs.resolve.outputs.name }}

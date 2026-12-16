@@ -33,7 +33,7 @@
  * Config (overridable via env):
  *   TP_REPO         default: affinidi/affinidi-tdk
  *   TP_WORKFLOW     default: nx-release.yaml   (basename inside .github/workflows)
- *   TP_ENVIRONMENT  default: main
+ *   TP_ENVIRONMENT  default: publish
  *   TP_REGISTRY     default: https://registry.npmjs.org
  *   TP_PERMISSION   default: allow-publish  (or allow-stage-publish)
  *
@@ -85,10 +85,15 @@ const REPO_ROOT = join(__dirname, '..', '..');
 //   allow-publish       -> CI may `npm publish` directly (matches our auto-release from main)
 //   allow-stage-publish -> CI may only stage; a maintainer promotes with 2FA (max security)
 type Permission = 'allow-publish' | 'allow-stage-publish';
+// The permission names `npm trust list --json` reports for each flag.
+const PERMISSION_IDS: Record<Permission, string> = {
+  'allow-publish': 'createPackage',
+  'allow-stage-publish': 'createStagedPackage',
+};
 const CFG = {
   repo: process.env.TP_REPO || 'affinidi/affinidi-tdk',
   workflow: process.env.TP_WORKFLOW || 'nx-release.yaml',
-  environment: process.env.TP_ENVIRONMENT || 'main',
+  environment: process.env.TP_ENVIRONMENT || 'publish',
   registry: process.env.TP_REGISTRY || 'https://registry.npmjs.org',
   permission: (process.env.TP_PERMISSION as Permission) || 'allow-publish',
 };
@@ -447,26 +452,75 @@ function gte(a: string, b: string): boolean {
   return true;
 }
 
-function alreadyTrusted(name: string): boolean {
-  const res = npm(['trust', 'list', name, '--json', '--registry', CFG.registry], { capture: true });
-  if (res.status !== 0) return false;
-  let data: any;
+type TrustEntry = Record<string, unknown>;
+
+/**
+ * Parses `npm trust list --json`. npm 11 prints one pretty-printed object per
+ * entry, separated by blank lines; an array or a `{ trustedPublishers }` /
+ * `{ publishers }` wrapper is accepted too. Anything unreadable gives [].
+ */
+function parseTrustList(stdout: string): TrustEntry[] {
+  const text = stdout.trim();
+  if (!text) return [];
+  let chunks: unknown[];
   try {
-    data = JSON.parse(res.stdout || '[]');
+    chunks = [JSON.parse(text)];
   } catch {
-    return false;
+    try {
+      chunks = text
+        .split(/\n\s*\n/)
+        .filter((chunk) => chunk.trim())
+        .map((chunk) => JSON.parse(chunk));
+    } catch {
+      return [];
+    }
   }
-  const list: unknown[] = Array.isArray(data)
-    ? data
-    : data?.trustedPublishers || data?.publishers || [];
-  return list.some((t) => {
-    const s = JSON.stringify(t).toLowerCase();
-    return (
-      s.includes(CFG.repo.toLowerCase()) &&
-      s.includes(CFG.workflow.toLowerCase()) &&
-      (!CFG.environment || s.includes(CFG.environment.toLowerCase()))
-    );
-  });
+  return chunks
+    .flatMap((chunk: any) =>
+      Array.isArray(chunk)
+        ? chunk
+        : Array.isArray(chunk?.trustedPublishers)
+          ? chunk.trustedPublishers
+          : Array.isArray(chunk?.publishers)
+            ? chunk.publishers
+            : [chunk],
+    )
+    .filter((entry): entry is TrustEntry => typeof entry === 'object' && entry !== null);
+}
+
+/**
+ * Whether `entry` is the trusted publisher this script registers. The fields
+ * are compared exactly: a substring match on the whole entry could find
+ * `publish` in another field and take a package that trusts `main` as done.
+ * Permissions are checked apart, by `hasPermissions`.
+ */
+function isConfiguredPublisher(entry: TrustEntry): boolean {
+  const lower = (value: unknown) => String(value ?? '').toLowerCase();
+  const file = lower(entry.file).split('/').pop();
+  return (
+    lower(entry.repository) === CFG.repo.toLowerCase() &&
+    file === CFG.workflow.toLowerCase() &&
+    (!CFG.environment || lower(entry.environment) === CFG.environment.toLowerCase())
+  );
+}
+
+/** The permissions an entry grants, sorted. An entry that reports none gives []. */
+function permissionsOf(entry: TrustEntry): string[] {
+  const permissions = Array.isArray(entry.permissions) ? entry.permissions : [];
+  return permissions.map((permission) => String(permission)).sort();
+}
+
+/** Whether `entry` grants exactly `permission`: no more, no less. */
+function hasPermissions(entry: TrustEntry, permission: Permission): boolean {
+  const granted = permissionsOf(entry);
+  return granted.length === 1 && granted[0] === PERMISSION_IDS[permission];
+}
+
+/** The package's trusted publishers, or null when `npm trust list` fails. Read only. */
+function trustedPublishers(name: string): TrustEntry[] | null {
+  const res = npm(['trust', 'list', name, '--json', '--registry', CFG.registry], { capture: true });
+  if (res.status !== 0) return null;
+  return parseTrustList(res.stdout || '');
 }
 
 function cmdTrust(pkgs: NpmPackage[], flags: Flags): void {
@@ -495,9 +549,46 @@ function cmdTrust(pkgs: NpmPackage[], flags: Flags): void {
   let skipped = 0;
   const failed: string[] = [];
   for (const p of pkgs) {
-    if (!flags.dryRun && alreadyTrusted(p.name)) {
+    // `npm trust list` only reads, so a dry run calls it too and previews the
+    // same skip or failure as the real run.
+    const listed = trustedPublishers(p.name);
+    if (listed === null) {
+      console.error(
+        `\u001b[33m? ${p.name}: could not read its trusted publishers (npm trust list failed); ` +
+          `continuing as if it has none\u001b[0m`,
+      );
+    }
+    const existing = listed ?? [];
+    if (existing.some((entry) => isConfiguredPublisher(entry) && hasPermissions(entry, permission))) {
       console.log(`= ${p.name} already has this trusted publisher, skipping`);
       skipped++;
+      continue;
+    }
+    // The same publisher with other permissions (for example `publish` when
+    // --stage asks for stage publish) is not changed: npm keeps one trusted
+    // publisher per package, so it must be revoked first.
+    const samePublisher = existing.filter(isConfiguredPublisher);
+    if (samePublisher.length > 0) {
+      const found = samePublisher
+        .map((entry) => `id ${String(entry.id ?? '?')}: ${permissionsOf(entry).join(', ') || 'none reported'}`)
+        .join('; ');
+      console.error(
+        `\u001b[31m! ${p.name} trusts this publisher with other permissions (${found}; ` +
+          `wanted ${PERMISSION_IDS[permission]}). Revoke it first: ` +
+          `npm trust revoke ${p.name} --id <id>\u001b[0m`,
+      );
+      failed.push(p.name);
+      continue;
+    }
+    // npm keeps one trusted publisher per package, so another one (for
+    // example environment=main) must be revoked before this one can be added.
+    if (existing.length > 0) {
+      const ids = existing.map((entry) => String(entry.id ?? '?')).join(', ');
+      console.error(
+        `\u001b[31m! ${p.name} trusts another publisher (id ${ids}). Revoke it first: ` +
+          `npm trust revoke ${p.name} --id <id>\u001b[0m`,
+      );
+      failed.push(p.name);
       continue;
     }
     const args = [
