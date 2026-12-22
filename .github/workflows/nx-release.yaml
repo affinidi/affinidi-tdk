@@ -13,8 +13,8 @@ on:
         required: true
         type: string
       version:
-        description: 'Version to publish (optional; on main it must equal package.json, on a tag the tag)'
-        required: false
+        description: 'Version to publish; the tag <package>-v<version> must exist (e.g. 2.0.0)'
+        required: true
         type: string
 
 jobs:
@@ -111,112 +111,99 @@ jobs:
           POETRY_PYPI_TOKEN_PYPI: ${{ steps.mint.outputs.api-token }}
           BASE_SHA: ${{ github.event.before }}
 
-  # Checks a publish request once, for both publish jobs below.
+  # A release tag publishes nothing itself. It asks for a publish run on main, so
+  # every publish uses main's copy of this file. A dispatch made with GITHUB_TOKEN
+  # does start a run; it is an exception to GitHub's rule against recursive runs.
+  request-publish:
+    if: >-
+      github.repository == 'affinidi/affinidi-tdk' &&
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # required to start the publish run
+    steps:
+      - name: Start the publish run on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # @affinidi-tdk/<name>-v<version>. The version starts at the "-v"
+          # followed by a semantic version, so a pre-release such as
+          # -v1.0.0-validate.1 keeps its own "-v".
+          TAG_RE='^(@affinidi-tdk/[a-z0-9][a-z0-9.-]*)-v([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)$'
+          if [[ ! "$GITHUB_REF_NAME" =~ $TAG_RE ]]; then
+            echo "::error::tag must be @affinidi-tdk/<name>-v<semantic version>"
+            exit 1
+          fi
+          # -f sends the value as it is; -F would read a leading "@" as a file name.
+          gh workflow run nx-release.yaml --ref main \
+            -f "package=${BASH_REMATCH[1]}" -f "version=${BASH_REMATCH[2]}"
+
+  # Checks a publish request once, for both pairs of publish jobs below.
   resolve:
     # Defence in depth, not a boundary on its own: this file runs from the same
     # commit as the run, so whoever controls that commit can change it. What
     # holds is the main environment's deployment policy and the tag ruleset.
-    # Any run that should not publish fails in this job with a message, rather
-    # than skipping both publish jobs without one.
-    if: >-
-      github.repository == 'affinidi/affinidi-tdk' &&
-      (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+    if: github.repository == 'affinidi/affinidi-tdk' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       name: ${{ steps.pkg.outputs.name }}
       version: ${{ steps.pkg.outputs.version }}
+      sha: ${{ steps.pkg.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0
+          fetch-depth: 0 # all tags, and main's history
           persist-credentials: false
 
-      # A tag can point at any commit. Publish only what is already on main.
-      - name: Require the commit to be on main
-        run: |
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
-            echo "::error::commit $GITHUB_SHA is not on main"
-            exit 1
-          }
-
-      - name: Resolve package and version
+      - name: Resolve package, version and tagged commit
         id: pkg
         env:
-          # Dispatch inputs and tag names are untrusted text. Read them from the
-          # environment; never paste them into the script with ${{ }}.
-          INPUT_PACKAGE: ${{ inputs.package }}
-          INPUT_VERSION: ${{ inputs.version }}
+          # Dispatch inputs are untrusted text. Read them from the environment;
+          # never paste them into the script with ${{ }}.
+          NAME: ${{ inputs.package }}
+          VERSION: ${{ inputs.version }}
         run: |
-          NAME_RE='^@affinidi-tdk/[a-z0-9][a-z0-9.-]*$'
-          SEMVER='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'
-          # @affinidi-tdk/<name>-v<version>. The version starts at the "-v"
-          # followed by a semantic version, so a pre-release such as
-          # -v1.0.0-validate.1 keeps its own "-v".
-          TAG_RE="^(@affinidi-tdk/[a-z0-9][a-z0-9.-]*)-v(${SEMVER})\$"
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            # A release tag, pushed or dispatched, names the package and version.
-            if [[ ! "$GITHUB_REF_NAME" =~ $TAG_RE ]]; then
-              echo "::error::tag must be @affinidi-tdk/<name>-v<semantic version>"
-              exit 1
-            fi
-            NAME="${BASH_REMATCH[1]}"
-            VERSION="${BASH_REMATCH[2]}"
-            # A dispatch on a tag re-publishes that tag, so the inputs must agree.
-            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-              if [ "$INPUT_PACKAGE" != "$NAME" ]; then
-                echo "::error::the package input does not match the tag"
-                exit 1
-              fi
-              if [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "$VERSION" ]; then
-                echo "::error::the version input does not match the tag"
-                exit 1
-              fi
-            fi
-          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            # A dispatch on main publishes main's code under the version main's
-            # package.json declares (checked below).
-            NAME="$INPUT_PACKAGE"
-            VERSION="$INPUT_VERSION"
-          else
-            echo "::error::dispatch from main, or from a release tag to re-publish it"
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::run this workflow from main; package and version select the release tag"
             exit 1
           fi
           # Whole-string checks: bash =~ anchors to the whole value, so a newline
           # cannot add a second line to GITHUB_OUTPUT the way a grep check would.
+          NAME_RE='^@affinidi-tdk/[a-z0-9][a-z0-9.-]*$'
+          VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$'
           if [[ ! "$NAME" =~ $NAME_RE ]]; then
             echo "::error::package must be @affinidi-tdk/<name>"
             exit 1
           fi
-          if [[ -n "$VERSION" && ! "$VERSION" =~ ^${SEMVER}$ ]]; then
+          if [[ ! "$VERSION" =~ $VERSION_RE ]]; then
             echo "::error::version must be a semantic version"
             exit 1
           fi
-          # A dispatch on main cannot choose a version: it may only publish the
-          # one main's package.json declares for the package. A new version
-          # comes from a release tag. Exactly one package.json may carry the
-          # name; anything else stops the run.
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            DECLARED=$(git ls-files -z -- '*package.json' \
-              | xargs -0 -r jq -r --arg name "$NAME" 'select(.name == $name) | .version // ""')
-            if [ -z "$DECLARED" ] || [[ "$DECLARED" == *$'\n'* ]]; then
-              echo "::error::no single package.json on main declares $NAME with a version"
-              exit 1
-            fi
-            if [ -n "$VERSION" ] && [ "$VERSION" != "$DECLARED" ]; then
-              echo "::error::version $VERSION does not match $DECLARED in package.json on main"
-              exit 1
-            fi
-          fi
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          TAG="${NAME}-v${VERSION}"
+          SHA=$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}") || {
+            echo "::error::release tag $TAG does not exist"
+            exit 1
+          }
+          # A tag can point at any commit. Publish only what is already on main.
+          git merge-base --is-ancestor "$SHA" origin/main || {
+            echo "::error::release tag $TAG is not on main"
+            exit 1
+          }
+          {
+            echo "name=$NAME"
+            echo "version=$VERSION"
+            echo "sha=$SHA"
+          } >> "$GITHUB_OUTPUT"
 
   # Native npm trusted publishing (OIDC), in two jobs.
   #
   # The release job above runs semantic-release with `npmPublish: false` for the
   # @semantic-release/npm packages, so it only creates and pushes version tags
-  # (no npm publish). Pushing those tags (via the app token) starts this pair:
+  # (no npm publish). Pushing those tags (via the app token) starts a publish run
+  # on main (request-publish, then resolve), which runs this pair:
   # build-npm installs and builds with no publishing rights and hands over one
   # tarball; publish-npm uploads that tarball with the npm CLI's own OIDC
   # exchange. No dependency install or build script runs while id-token is
@@ -233,6 +220,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.resolve.outputs.sha }} # the tagged commit
           fetch-depth: 0
           # Publish jobs never push; keep the token out of .git/config.
           persist-credentials: false
@@ -262,7 +250,7 @@ jobs:
           esac
 
       - name: Set version from tag
-        if: steps.root.outputs.publish == 'true' && needs.resolve.outputs.version != ''
+        if: steps.root.outputs.publish == 'true'
         working-directory: ${{ steps.root.outputs.root }}
         env:
           PKG_VERSION: ${{ needs.resolve.outputs.version }}
@@ -295,8 +283,8 @@ jobs:
     if: needs.build-npm.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: main
-    # One group per package, so a tag push and a re-publish of the same tag wait
-    # for each other, and runs for different packages go side by side.
+    # One group per package, so two runs for the same package wait for each
+    # other, and runs for different packages go side by side.
     concurrency: publish-npm-${{ needs.resolve.outputs.name }}
     permissions:
       contents: read
@@ -313,7 +301,11 @@ jobs:
           # npm trusted publishing (OIDC) requires npm CLI >= 11.5.1, which ships with Node 24.
           node-version: '^24.22.1'
 
-      - name: Publish to npm (trusted publishing / OIDC)
+      # The build ran dependency code, so do not trust what it handed over. npm
+      # reads the name and version here the same way `npm publish` will.
+      - name: Check the tarball is the requested release
+        env:
+          EXPECTED: ${{ needs.resolve.outputs.name }}@${{ needs.resolve.outputs.version }}
         run: |
           shopt -s nullglob
           tarballs=(npm-package/*.tgz)
@@ -321,9 +313,16 @@ jobs:
             echo "::error::expected one tarball, found ${#tarballs[@]}"
             exit 1
           fi
-          npm publish "${tarballs[0]}" --ignore-scripts
+          ACTUAL=$(npm pack "./${tarballs[0]}" --dry-run --json --ignore-scripts | jq -r '.[] | "\(.name)@\(.version)"')
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::the build packed something other than $EXPECTED"
+            exit 1
+          fi
 
-  # Tag-triggered publishing for the jsii/publib package (iota-core), in two jobs.
+      - name: Publish to npm (trusted publishing / OIDC)
+        run: npm publish ./npm-package/*.tgz --ignore-scripts
+
+  # Publishing for the jsii/publib package (iota-core), in two jobs.
   #
   # It publishes to BOTH npm and PyPI. semantic-release only creates the version
   # tag (its @semantic-release/exec no longer runs a publishCmd). build-jsii runs
@@ -343,6 +342,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.resolve.outputs.sha }} # the tagged commit
           fetch-depth: 0
           # Publish jobs never push; keep the token out of .git/config.
           persist-credentials: false
@@ -363,14 +363,14 @@ jobs:
             | node -e 'let s="";process.stdin.on("data",d=>{s+=d}).on("end",()=>{process.stdout.write(JSON.parse(s).root||"")})')
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           # Only the publib packages (npm + PyPI) publish here. Everything else is a
-          # no-op so a single tag push can safely trigger both build jobs.
+          # no-op so a single publish run can safely start both build jobs.
           case "$ROOT" in
             libs/iota-core) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "publish=false" >> "$GITHUB_OUTPUT" ;;
           esac
 
       - name: Set version from tag
-        if: steps.root.outputs.publish == 'true' && needs.resolve.outputs.version != ''
+        if: steps.root.outputs.publish == 'true'
         working-directory: ${{ steps.root.outputs.root }}
         env:
           PKG_VERSION: ${{ needs.resolve.outputs.version }}
@@ -398,8 +398,8 @@ jobs:
     if: needs.build-jsii.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: main
-    # One group per package, so a tag push and a re-publish of the same tag wait
-    # for each other, and runs for different packages go side by side.
+    # One group per package, so two runs for the same package wait for each
+    # other, and runs for different packages go side by side.
     concurrency: publish-jsii-${{ needs.resolve.outputs.name }}
     permissions:
       contents: read
@@ -411,6 +411,45 @@ jobs:
         with:
           name: jsii-dist
           path: dist
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          # npm trusted publishing (OIDC) requires npm CLI >= 11.5.1, which ships with Node 24.
+          node-version: '^24.22.1'
+
+      # The build ran dependency code, so do not trust what it handed over. Check
+      # both registries' files before the first upload.
+      - name: Check the files are the requested release
+        env:
+          PKG_NAME: ${{ needs.resolve.outputs.name }}
+          EXPECTED: ${{ needs.resolve.outputs.name }}@${{ needs.resolve.outputs.version }}
+        run: |
+          shopt -s nullglob
+          tarballs=(dist/js/*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "::error::expected one npm tarball, found ${#tarballs[@]}"
+            exit 1
+          fi
+          # npm reads the name and version here the same way `npm publish` will.
+          ACTUAL=$(npm pack "./${tarballs[0]}" --dry-run --json --ignore-scripts | jq -r '.[] | "\(.name)@\(.version)"')
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::the build packed something other than $EXPECTED"
+            exit 1
+          fi
+          # @affinidi-tdk/iota-core is affinidi_tdk_iota_core on PyPI, which
+          # rejects a file whose name does not match its project.
+          PYPI_NAME=$(tr '/.-' '___' <<< "${PKG_NAME#@}")
+          dists=(dist/python/*)
+          if [ "${#dists[@]}" -eq 0 ]; then
+            echo "::error::no Python files in dist/python"
+            exit 1
+          fi
+          for dist in "${dists[@]}"; do
+            if [[ "$dist" != "dist/python/${PYPI_NAME}-"[0-9]* ]]; then
+              echo "::error::the build made a Python file that is not part of $PYPI_NAME"
+              exit 1
+            fi
+          done
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -430,27 +469,14 @@ jobs:
           TWINE_PASSWORD: ${{ steps.mint.outputs.api-token }}
         run: twine upload --verbose --skip-existing dist/python/*
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          # npm trusted publishing (OIDC) requires npm CLI >= 11.5.1, which ships with Node 24.
-          node-version: '^24.22.1'
-
       - name: Publish to npm (trusted publishing / OIDC)
+        env:
+          SPEC: ${{ needs.resolve.outputs.name }}@${{ needs.resolve.outputs.version }}
         run: |
-          shopt -s nullglob
-          tarballs=(dist/js/*.tgz)
-          if [ "${#tarballs[@]}" -eq 0 ]; then
-            echo "::error::no npm tarball in dist/js"
-            exit 1
+          # Like publib-npm before: skip a version npm already has, so a re-run
+          # after PyPI succeeded and npm failed can finish the job.
+          if npm view "$SPEC" version >/dev/null 2>&1; then
+            echo "$SPEC is already on npm, skipping"
+          else
+            npm publish ./dist/js/*.tgz --ignore-scripts --access public
           fi
-          for tgz in "${tarballs[@]}"; do
-            SPEC=$(tar -xOzf "$tgz" package/package.json \
-              | node -e 'let s="";process.stdin.on("data",d=>{s+=d}).on("end",()=>{const p=JSON.parse(s);process.stdout.write(p.name+"@"+p.version)})')
-            # Like publib-npm before: skip a version npm already has, so a re-run
-            # after PyPI succeeded and npm failed can finish the job.
-            if npm view "$SPEC" version >/dev/null 2>&1; then
-              echo "$SPEC is already on npm, skipping"
-            else
-              npm publish "$tgz" --ignore-scripts --access public
-            fi
-          done
