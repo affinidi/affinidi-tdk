@@ -33,7 +33,7 @@
  * Config (overridable via env):
  *   TP_REPO         default: affinidi/affinidi-tdk
  *   TP_WORKFLOW     default: nx-release.yaml   (basename inside .github/workflows)
- *   TP_ENVIRONMENT  default: publish
+ *   TP_ENVIRONMENT  default: main
  *   TP_REGISTRY     default: https://registry.npmjs.org
  *   TP_PERMISSION   default: allow-publish  (or allow-stage-publish)
  *
@@ -93,7 +93,7 @@ const PERMISSION_IDS: Record<Permission, string> = {
 const CFG = {
   repo: process.env.TP_REPO || 'affinidi/affinidi-tdk',
   workflow: process.env.TP_WORKFLOW || 'nx-release.yaml',
-  environment: process.env.TP_ENVIRONMENT || 'publish',
+  environment: process.env.TP_ENVIRONMENT || 'main',
   registry: process.env.TP_REGISTRY || 'https://registry.npmjs.org',
   permission: (process.env.TP_PERMISSION as Permission) || 'allow-publish',
 };
@@ -491,7 +491,8 @@ function parseTrustList(stdout: string): TrustEntry[] {
 /**
  * Whether `entry` is the trusted publisher this script registers. The fields
  * are compared exactly: a substring match on the whole entry could find
- * `publish` in another field and take a package that trusts `main` as done.
+ * `main` in another field and take a package that trusts another environment as
+ * done.
  * Permissions are checked apart, by `hasPermissions`.
  */
 function isConfiguredPublisher(entry: TrustEntry): boolean {
@@ -581,7 +582,7 @@ function cmdTrust(pkgs: NpmPackage[], flags: Flags): void {
       continue;
     }
     // npm keeps one trusted publisher per package, so another one (for
-    // example environment=main) must be revoked before this one can be added.
+    // example another environment) must be revoked before this one can be added.
     if (existing.length > 0) {
       const ids = existing.map((entry) => String(entry.id ?? '?')).join(', ');
       console.error(

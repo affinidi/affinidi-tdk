@@ -5,7 +5,7 @@ trusted publishing (OIDC)** — no long-lived `NPM_TOKEN`. Publishes use
 short-lived, workflow-scoped credentials and get automatic provenance.
 
 Publishing is **decoupled**: `semantic-release` only creates the version git
-tag, and dedicated **tag-triggered jobs** in `nx-release.yaml` run the actual
+tag. The tag starts a publish run of `nx-release.yaml` on `main`, whose jobs do the
 OIDC publish, each as a build job and a publish job (`build-npm` / `publish-npm`
 for plain-TS clients + the jsii `common` package, `build-jsii` / `publish-jsii`
 for the publib packages `iota-core` / `auth-provider`).
@@ -39,7 +39,12 @@ npm CLI ever runs, so instead of publishing inline we split releasing in two:
   `npmPublish: false` (plain-TS + `common`) or with no exec `publishCmd`
   (`iota-core` / `auth-provider`), so it only creates and pushes the version
   tag `@affinidi-tdk/<name>-v<version>`.
-- **Publishing (tag-triggered jobs).** Pushing that tag triggers two pairs:
+- **Requesting (`request-publish`).** Pushing that tag publishes nothing itself.
+  It starts `nx-release.yaml` on `main` with the tag's package and version, so
+  every publish uses `main`'s copy of the workflow.
+- **Checking (`resolve`).** The run on `main` stops unless the release tag exists
+  and its commit is on `main`.
+- **Publishing.** Two pairs then build the tagged commit and publish it:
   - `build-npm` builds and packs the plain-TS clients + the jsii `common`
     package; `publish-npm` then `npm publish`es that tarball via the npm CLI's
     **native OIDC** exchange.
@@ -48,10 +53,12 @@ npm CLI ever runs, so instead of publishing inline we split releasing in two:
     minted token) and `dist/js` to **npm** (native OIDC).
 - The build jobs install dependencies and build with no `id-token`. The publish
   jobs only upload what the build jobs made, with lifecycle scripts off, so no
-  dependency code runs while a publish token can be minted.
-- Both publish jobs run in `environment: publish`. Each package's npm trusted
-  publisher, and the `iota-core` PyPI trusted publisher, must name that
-  environment (see the registration section).
+  dependency code runs while a publish token can be minted. Before uploading, they
+  check that the files are the requested package (and, on npm, version).
+- Both publish jobs run in the same workflow file and `environment: main`, so
+  the npm/PyPI trusted-publisher claims match with no extra configuration.
+- Publishing needs the `main` environment to accept only branch `main`. It needs
+  no tag rule.
 - The publish jobs run on Node 24 (npm >= 11.5.1, required for OIDC) with
   `id-token: write` and pass no `NPM_TOKEN`/`NODE_AUTH_TOKEN`.
 - `tp:check` runs on every PR (`nx-branch.yaml`) and fails if a package is not
@@ -75,44 +82,9 @@ npm logout                # IMPORTANT: revoke the login token afterwards
 ```
 
 Each package is registered with:
-`repository=affinidi/affinidi-tdk`, `file=nx-release.yaml`, `environment=publish`,
+`repository=affinidi/affinidi-tdk`, `file=nx-release.yaml`, `environment=main`,
 `permission=publish` (CI may `npm publish` directly, matching our auto-release
 from `main`).
-
-**Moving from `environment=main`.** Packages registered before the publish jobs
-moved to the `publish` environment name `main`. npm allows **one** trusted
-publisher per package, so `tp:trust` cannot add `publish` next to `main`: for an
-already-registered package it fails. The move is a cutover, done in one sitting
-with nothing released in between:
-
-1. **Before:** a repo admin creates the `publish` environment with custom
-   deployment rules: branch `main` and tag `@affinidi-tdk/*-v*` only. Do not
-   copy `main`'s rules, which also allow tag `**`. If `publish` does not exist
-   when the workflow first uses it, GitHub creates it with no protection, and
-   that is the environment the registries would trust.
-2. **Pause releases:** hold merges to `main`, then
-   `gh workflow disable nx-release.yaml` so no new run starts. Then check that
-   no run is left queued, waiting or in progress, and wait for any that is:
-   `gh run list --workflow nx-release.yaml --limit 50 --json status,url --jq '.[] | select(.status != "completed")'`
-   must print nothing. A run that starts after the npm revokes fails to
-   publish, and its tag then needs a re-publish.
-3. Merge the change that moves the publish jobs to `publish`.
-4. **npm** (org owner): for each package, `npm trust list <pkg>` to find the id
-   of the `main` entry, then `npm trust revoke <pkg> --id <id>`. Then
-   `TP_ENVIRONMENT=publish npm run tp:trust`, and check with `npm trust list`
-   that each package has one entry, naming `publish`.
-5. **PyPI** (owner of `affinidi_tdk_iota_core`): add a GitHub publisher with
-   environment `publish`, then remove the one naming `main`. PyPI allows
-   several, so add before you remove.
-6. **Resume:** `gh workflow enable nx-release.yaml`, then lift the merge hold.
-
-**The 8 `clients/python/*` PyPI publishers stay on `main`.** The `release` job
-runs in `environment: main` and publishes them with `poetry publish`, using the
-token it mints from PyPI. Moving them to `publish` breaks that mint, and the
-next push to `main` then tags nothing.
-
-Old release tags still carry the old workflow, which publishes from `main`; once
-`main` is no longer trusted on npm, those tags cannot publish.
 
 **About 2FA:** `npm trust` is a write operation, so npm requires two-factor
 authentication. The script runs npm with an inherited terminal, so just complete
@@ -124,9 +96,9 @@ in ~30s, so `--otp` is only practical with `--only`). Any packages that fail
 (e.g. a cancelled/expired OTP) are listed at the end with a ready-to-run
 re-invocation; packages already registered for the configured environment are
 skipped, so re-running is safe. A package that trusts another publisher (for
-example `environment=main`), or this publisher with other permissions, is not
-changed: `tp:trust` lists it as failed with the id to revoke (see the move from
-`main` above).
+example another environment), or this publisher with other permissions, is not
+changed: `tp:trust` lists it as failed with the id to revoke. npm keeps one
+trusted publisher per package, so revoke that entry, then run `tp:trust` again.
 
 > **Which npm is used?** `@semantic-release/npm` vendors an older `npm` under
 > `node_modules/.bin`, which `npm run` puts first on `PATH`. The script
@@ -187,38 +159,28 @@ verified an OIDC publish succeeds, then revoke the old `NPM_TOKEN`.
 ## Re-publish a version
 
 If a publish job fails after the release job pushed the tag, run the workflow
-again from that tag. It rebuilds the tagged commit and publishes the version in
-the tag.
+again **from `main`** with that tag's package and version. It rebuilds the tagged
+commit and publishes it.
 
-1. In Actions, open **release** and choose **Run workflow**.
-2. Under **Use workflow from**, open the **Tags** tab and pick the tag, for
-   example `@affinidi-tdk/iota-core-v2.0.0`.
-3. Set **package** to the package in the tag (`@affinidi-tdk/iota-core`) and
-   leave **version** empty.
+1. In Actions, open **release** and choose **Run workflow**. Keep the branch on
+   `main`.
+2. Set **package** (`@affinidi-tdk/iota-core`) and **version** (`2.0.0`).
 
 From the CLI:
 
 ```sh
-gh workflow run nx-release.yaml --ref '@affinidi-tdk/iota-core-v2.0.0' \
-  -f package=@affinidi-tdk/iota-core
+gh workflow run nx-release.yaml --ref main \
+  -f package=@affinidi-tdk/iota-core -f version=2.0.0
 ```
 
-The run stops with an error if the package or version does not match the tag,
-or if the tagged commit is not on `main`. Start one run per package: each
-package has its own concurrency group, so the runs do not cancel each other.
-
-A run from `main` is different. It builds the current `main` code and publishes
-it under the version in `main`'s `package.json` for that package. Leave
-**version** empty, or give that same version: any other version stops the run
-with an error. A new version comes from a release tag, not from a run on `main`.
+The run stops with an error if the tag `<package>-v<version>` does not exist, or
+if its commit is not on `main`. Start one run per package: each package has its
+own concurrency group, so the runs do not cancel each other.
 
 ## Recommended rollout
 
-1. Do the cutover in **Moving from `environment=main`** above, in that order:
-   create `publish`, pause releases, merge, move the npm and PyPI publishers,
-   resume. Do not merge first and register later: the first tag push would
-   create `publish` with no rules, and `tp:trust` fails for every package that
-   still trusts `main`. Run `npm logout` once `tp:trust` succeeds.
+1. Run `npm run tp:trust` as an org owner (npm >= 12) to register all packages,
+   then `npm logout` to revoke the login token.
 2. Trigger a release and confirm packages publish via OIDC (provenance badge appears).
 3. Harden per package on npmjs.com: **"Require two-factor authentication and
    disallow tokens"** (see above), then revoke the old `NPM_TOKEN` automation token.
