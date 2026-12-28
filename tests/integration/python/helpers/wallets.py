@@ -1,9 +1,17 @@
 import json
+import time
+from datetime import datetime
 from .auth import get_client_configuration
 from .utils import generate_random_string
 from affinidi_tdk_wallets_client import WalletApi, ApiClient, CreateWalletInput, CreateWalletV2Input, Configuration
 from affinidi_tdk_wallets_client.exceptions import NotFoundException as WalletNotFoundException
 from affinidi_tdk_credential_issuance_client import ConfigurationApi, Configuration as CISConfig, ApiClient as CISApiClient
+
+# A project holds at most 10 wallets, and suites run against it at the same time.
+WALLETS_LIMIT = 10
+STALE_WALLET_SECONDS = 30 * 60
+SLOT_WAIT_SECONDS = 60
+SLOT_POLL_SECONDS = 10
 
 def create_wallet(did_web=False):
     config = get_client_configuration(Configuration)
@@ -74,34 +82,49 @@ def ensure_config_wallet_exists(config_id):
                 update_input = {"issuer_wallet_id": new_wallet["id"]}
                 config_api.update_issuance_config_by_id(config_id, update_input)
 
-def clear_wallets():
-    """Delete all wallets except the issuance configuration's one, so a run starts with free wallet slots."""
-    check_wallets_limit_exceeded(threshold=0)
+def _created(wallet):
+    """Creation time as a timestamp; a wallet without one counts as new."""
+    try:
+        return datetime.fromisoformat(wallet['created_at'].replace('Z', '+00:00')).timestamp()
+    except (KeyError, AttributeError, ValueError):
+        return time.time()
 
-def check_wallets_limit_exceeded(threshold=7):
+def _issuance_config_wallet_id():
+    try:
+        cis_config = get_client_configuration(CISConfig)
+        with CISApiClient(cis_config) as cis_client:
+            config_data = json.loads(ConfigurationApi(cis_client).get_issuance_config_list().json())
+            if config_data.get('configurations'):
+                return config_data['configurations'][0].get('issuer_wallet_id')
+    except Exception:
+        pass  # Proceed without protection if config unavailable
+    return None
+
+def check_wallets_limit_exceeded():
+    """Free a wallet slot without deleting wallets a concurrent run may be using.
+
+    Deletes wallets older than STALE_WALLET_SECONDS. If the project is still full, waits for a
+    slot, then deletes the oldest wallet. The issuance configuration's wallet is never deleted.
+    """
+    protected_wallet_id = _issuance_config_wallet_id()
+    deadline = time.time() + SLOT_WAIT_SECONDS
     config = get_client_configuration(Configuration)
     with ApiClient(config) as api_client:
         api_instance = WalletApi(api_client)
-        response = api_instance.list_wallets()
-        wallets = json.loads(response.json())['wallets']
+        while True:
+            wallets = json.loads(api_instance.list_wallets().json())['wallets']
+            by_age = sorted((w for w in wallets if w['id'] != protected_wallet_id), key=_created)
+            doomed = [w for w in by_age if time.time() - _created(w) > STALE_WALLET_SECONDS]
+            if not doomed and len(wallets) >= WALLETS_LIMIT and time.time() >= deadline:
+                doomed = by_age[:1]
 
-        # Threshold check with protected wallet logic
-        if len(wallets) > threshold:
-            # Get protected wallet ID from issuance configuration
-            protected_wallet_id = None
-            try:
-                cis_config = get_client_configuration(CISConfig)
-                with CISApiClient(cis_config) as cis_client:
-                    config_api = ConfigurationApi(cis_client)
-                    config_list = config_api.get_issuance_config_list()
-                    config_data = json.loads(config_list.json())
-                    if config_data.get('configurations'):
-                        protected_wallet_id = config_data['configurations'][0].get('issuer_wallet_id')
-            except:
-                pass  # Proceed without protection if config unavailable
-
-            print("❗️Deleting wallets.")
-            for wallet in wallets:
-                # Skip deleting the wallet used by the issuance configuration
-                if wallet['id'] != protected_wallet_id:
+            print(f"Wallets in project: {len(wallets)}, deleting: {len(doomed)}")
+            for wallet in doomed:
+                try:
                     delete_wallet(wallet['id'])
+                except WalletNotFoundException:
+                    pass  # a concurrent run deleted it first
+
+            if len(wallets) - len(doomed) < WALLETS_LIMIT:
+                return
+            time.sleep(SLOT_POLL_SECONDS)
