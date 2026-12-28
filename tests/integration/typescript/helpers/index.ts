@@ -18,9 +18,11 @@ const required = (name: string) => {
 
 const isProd = EnvironmentUtils.fetchEnvironment() === Environment.PRODUCTION
 
-// NOTE: Max number of wallets for project is 10. Making clean up,
-//       if wallet number exceeds threshold, to prevent 422 error
-const WALLETS_LIMIT_THRESHOLD = 7
+// A project holds at most 10 wallets, and suites run against it at the same time.
+const WALLETS_LIMIT = 10
+const STALE_WALLET_MS = 30 * 60 * 1000
+const SLOT_WAIT_MS = 60 * 1000
+const SLOT_POLL_MS = 10 * 1000
 
 const {
   TOKEN_ID: tokenIdProd = isProd ? required('TOKEN_ID') : '',
@@ -118,41 +120,59 @@ export const createWallet = async () => {
   return data.wallet
 }
 
-// Deletes all wallets except the issuance configuration's one, so a run starts with free wallet slots
-export const clearWallets = () => checkWalletsLimitExceeded(0)
+const getIssuanceConfigWalletId = async (): Promise<string | undefined> => {
+  try {
+    const cisConfig = ClientsConfigurationService.getCredentialIssuanceClientConfiguration()
+    const { ConfigurationApi } = await import('@affinidi-tdk/credential-issuance-client')
+    const configList = await new ConfigurationApi(cisConfig).getIssuanceConfigList()
+    return configList.data?.configurations?.[0]?.issuerWalletId
+  } catch (error) {
+    // If we can't get the config, proceed without protection
+    return undefined
+  }
+}
 
-export const checkWalletsLimitExceeded = async (threshold = WALLETS_LIMIT_THRESHOLD) => {
+// Creation time in ms; a wallet without one counts as new
+const createdMs = (wallet: { createdAt?: string }) => {
+  const created = Date.parse(wallet.createdAt ?? '')
+  return Number.isNaN(created) ? Date.now() : created
+}
+
+// Frees a wallet slot without deleting wallets a concurrent run may be using: deletes wallets older
+// than STALE_WALLET_MS; if the project is still full, waits for a slot, then deletes the oldest wallet.
+// The issuance configuration's wallet is never deleted.
+export const checkWalletsLimitExceeded = async () => {
   const configuration = ClientsConfigurationService.getWalletsClientConfiguration()
   const api = new WalletApi(configuration)
+  const protectedWalletId = await getIssuanceConfigWalletId()
+  const deadline = Date.now() + SLOT_WAIT_MS
 
-  const { data } = await api.listWallets()
-  expect(data).to.have.a.property('wallets')
-  expect(data.wallets).to.be.an('array')
-  console.log(`Wallets listed in project: ${data.wallets?.length}`)
+  for (;;) {
+    const { data } = await api.listWallets()
+    expect(data).to.have.a.property('wallets')
+    expect(data.wallets).to.be.an('array')
+    const wallets = data.wallets ?? []
 
-  if (data.wallets && data.wallets.length > threshold) {
-    console.log('❗️Deleting wallets.')
-
-    // Get protected wallet ID from issuance configuration
-    let protectedWalletId: string | undefined
-    try {
-      const cisConfig = ClientsConfigurationService.getCredentialIssuanceClientConfiguration()
-      const { ConfigurationApi } = await import('@affinidi-tdk/credential-issuance-client')
-      const configApi = new ConfigurationApi(cisConfig)
-      const configList = await configApi.getIssuanceConfigList()
-      if (configList.data?.configurations && configList.data.configurations.length > 0) {
-        protectedWalletId = configList.data.configurations[0].issuerWalletId
-      }
-    } catch (error) {
-      // If we can't get the config, proceed without protection
+    const byAge = wallets
+      .filter((wallet) => wallet.id !== protectedWalletId)
+      .sort((a, b) => createdMs(a) - createdMs(b))
+    let doomed = byAge.filter((wallet) => Date.now() - createdMs(wallet) > STALE_WALLET_MS)
+    if (doomed.length === 0 && wallets.length >= WALLETS_LIMIT && Date.now() >= deadline) {
+      doomed = byAge.slice(0, 1)
     }
 
-    // Skip deleting the wallet used by the issuance configuration
+    console.log(`Wallets in project: ${wallets.length}, deleting: ${doomed.length}`)
     await Promise.all(
-      data.wallets
-        .filter((wallet) => wallet.id !== protectedWalletId)
-        .map((wallet) => deleteWallet(wallet.id as string)),
+      doomed.map((wallet) =>
+        api.deleteWallet(wallet.id as string).catch((error) => {
+          // 404: a concurrent run deleted it first
+          if (error?.response?.status !== 404) throw error
+        }),
+      ),
     )
+
+    if (wallets.length - doomed.length < WALLETS_LIMIT) return
+    await new Promise((resolve) => setTimeout(resolve, SLOT_POLL_MS))
   }
 }
 
