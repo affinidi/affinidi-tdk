@@ -14,6 +14,7 @@ SLOT_WAIT_SECONDS = 60
 SLOT_POLL_SECONDS = 10
 
 def create_wallet(did_web=False):
+    check_wallets_limit_exceeded()
     config = get_client_configuration(Configuration)
     with ApiClient(config) as api_client:
         api_instance = WalletApi(api_client)
@@ -33,6 +34,7 @@ def create_wallet_v2(did_method="key"):
     Args:
         did_method: Either "key", "web", or "peer0". Defaults to "key".
     """
+    check_wallets_limit_exceeded()
     config = get_client_configuration(Configuration)
     with ApiClient(config) as api_client:
         api_instance = WalletApi(api_client)
