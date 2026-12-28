@@ -4,11 +4,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import com.affinidi.tdk.wallets.client.ApiClient;
+import com.affinidi.tdk.wallets.client.ApiException;
 import com.affinidi.tdk.wallets.client.Configuration;
 import com.affinidi.tdk.wallets.client.auth.ApiKeyAuth;
 import com.affinidi.tdk.wallets.client.apis.WalletApi;
@@ -20,8 +24,11 @@ import com.affinidi.tdk.common.EnvironmentUtil;
  * Wallet helpers used across integration tests.
  */
 public class WalletsTestHelper {
-    private static final int WALLETS_LIMIT_THRESHOLD = 7;
-    private static boolean walletsCleared = false;
+    // A project holds at most 10 wallets, and suites run against it at the same time.
+    private static final int WALLETS_LIMIT = 10;
+    private static final Duration STALE_WALLET = Duration.ofMinutes(30);
+    private static final Duration SLOT_WAIT = Duration.ofSeconds(60);
+    private static final Duration SLOT_POLL = Duration.ofSeconds(10);
 
     private static WalletApi getWalletApi() {
         ApiClient client = Configuration.getDefaultApiClient();
@@ -124,41 +131,54 @@ public class WalletsTestHelper {
         return null;
     }
 
-    /**
-     * Ensures the wallet limit (10) has not been exceeded.
-     *
-     * @throws Exception if wallet limit is exceeded
-     */
-    public static void checkWalletsLimitExceeded() throws Exception {
-        clearWalletsOnce();
-        checkWalletsLimitExceeded(WALLETS_LIMIT_THRESHOLD);
+    /** Creation time of a wallet; a wallet without one counts as new. */
+    private static Instant createdAt(WalletDto wallet) {
+        try {
+            return Instant.parse(wallet.getCreatedAt());
+        } catch (RuntimeException e) {
+            return Instant.now();
+        }
     }
 
     /**
-     * Deletes all wallets except the issuance configuration's one, once per run,
-     * so the run starts with free wallet slots.
+     * Frees a wallet slot without deleting wallets a concurrent run may be using.
+     * Deletes wallets older than {@link #STALE_WALLET}. If the project is still full, waits for a
+     * slot, then deletes the oldest wallet. The issuance configuration's wallet is never deleted.
      *
      * @throws Exception if listing or deleting wallets fails
      */
-    private static synchronized void clearWalletsOnce() throws Exception {
-        if (walletsCleared) return;
-        walletsCleared = true;
-        checkWalletsLimitExceeded(0);
-    }
+    public static void checkWalletsLimitExceeded() throws Exception {
+        String protectedWalletId = getIssuanceConfigWalletId();
+        Instant deadline = Instant.now().plus(SLOT_WAIT);
 
-    private static void checkWalletsLimitExceeded(int threshold) throws Exception {
-        List<WalletDto> wallets = getWalletApi().listWallets(null).getWallets();
+        while (true) {
+            List<WalletDto> wallets = getWalletApi().listWallets(null).getWallets();
+            if (wallets == null) return;
 
-        if (wallets != null && wallets.size() > threshold) {
-            System.out.println("❗️Deleting wallets.");
-            String protectedWalletId = getIssuanceConfigWalletId();
-            for (WalletDto wallet : wallets) {
-                String id = wallet.getId();
-                // Skip deleting the wallet used by the issuance configuration
-                if (!id.equals(protectedWalletId)) {
-                    deleteWallet(id);
+            Instant staleBefore = Instant.now().minus(STALE_WALLET);
+            List<WalletDto> byAge = wallets.stream()
+                .filter(wallet -> !wallet.getId().equals(protectedWalletId))
+                .sorted(Comparator.comparing(WalletsTestHelper::createdAt))
+                .collect(Collectors.toList());
+            List<WalletDto> doomed = byAge.stream()
+                .filter(wallet -> createdAt(wallet).isBefore(staleBefore))
+                .collect(Collectors.toList());
+            if (doomed.isEmpty() && wallets.size() >= WALLETS_LIMIT && !Instant.now().isBefore(deadline)) {
+                doomed = byAge.subList(0, Math.min(1, byAge.size()));
+            }
+
+            System.out.println("Wallets in project: " + wallets.size() + ", deleting: " + doomed.size());
+            for (WalletDto wallet : doomed) {
+                try {
+                    deleteWallet(wallet.getId());
+                } catch (ApiException e) {
+                    // 404: a concurrent run deleted it first
+                    if (e.getCode() != 404) throw e;
                 }
             }
+
+            if (wallets.size() - doomed.size() < WALLETS_LIMIT) return;
+            Thread.sleep(SLOT_POLL.toMillis());
         }
     }
 
