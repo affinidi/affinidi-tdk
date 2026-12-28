@@ -11,7 +11,8 @@ from affinidi_tdk_login_configuration_client import (
     GroupApi,
 )
 
-BLOCK_USER_ID = "test_user_123"
+# Unique per run: suites running at the same time share the project's deny list
+BLOCK_USER_ID = f"test_user_{generate_random_string()}"
 
 @pytest.fixture(scope="module")
 def api_client():
