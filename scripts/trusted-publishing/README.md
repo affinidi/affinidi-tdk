@@ -49,8 +49,9 @@ npm CLI ever runs, so instead of publishing inline we split releasing in two:
 - The build jobs install dependencies and build with no `id-token`. The publish
   jobs only upload what the build jobs made, with lifecycle scripts off, so no
   dependency code runs while a publish token can be minted.
-- Both publish jobs run in the same workflow file and `environment: main`, so
-  the npm/PyPI trusted-publisher claims match with no extra configuration.
+- Both publish jobs run in `environment: publish`. Each package's npm trusted
+  publisher, and the `iota-core` PyPI trusted publisher, must name that
+  environment (see the registration section).
 - The publish jobs run on Node 24 (npm >= 11.5.1, required for OIDC) with
   `id-token: write` and pass no `NPM_TOKEN`/`NODE_AUTH_TOKEN`.
 - `tp:check` runs on every PR (`nx-branch.yaml`) and fails if a package is not
@@ -68,15 +69,50 @@ npm silently omits them and the registry rejects the request). Run once
 npm i -g npm@latest       # ensure your npm is >= 12 (check with: npm -v)
 npm login                 # as an @affinidi-tdk owner
 npm run tp:trust          # registers every package with `publish` permission
-# preview first if you like:
+# preview first if you like (reads each package's current publisher, changes nothing):
 npm run tp:trust -- --dry-run
 npm logout                # IMPORTANT: revoke the login token afterwards
 ```
 
 Each package is registered with:
-`repository=affinidi/affinidi-tdk`, `file=nx-release.yaml`, `environment=main`,
+`repository=affinidi/affinidi-tdk`, `file=nx-release.yaml`, `environment=publish`,
 `permission=publish` (CI may `npm publish` directly, matching our auto-release
 from `main`).
+
+**Moving from `environment=main`.** Packages registered before the publish jobs
+moved to the `publish` environment name `main`. npm allows **one** trusted
+publisher per package, so `tp:trust` cannot add `publish` next to `main`: for an
+already-registered package it fails. The move is a cutover, done in one sitting
+with nothing released in between:
+
+1. **Before:** a repo admin creates the `publish` environment with custom
+   deployment rules: branch `main` and tag `@affinidi-tdk/*-v*` only. Do not
+   copy `main`'s rules, which also allow tag `**`. If `publish` does not exist
+   when the workflow first uses it, GitHub creates it with no protection, and
+   that is the environment the registries would trust.
+2. **Pause releases:** hold merges to `main`, then
+   `gh workflow disable nx-release.yaml` so no new run starts. Then check that
+   no run is left queued, waiting or in progress, and wait for any that is:
+   `gh run list --workflow nx-release.yaml --limit 50 --json status,url --jq '.[] | select(.status != "completed")'`
+   must print nothing. A run that starts after the npm revokes fails to
+   publish, and its tag then needs a re-publish.
+3. Merge the change that moves the publish jobs to `publish`.
+4. **npm** (org owner): for each package, `npm trust list <pkg>` to find the id
+   of the `main` entry, then `npm trust revoke <pkg> --id <id>`. Then
+   `TP_ENVIRONMENT=publish npm run tp:trust`, and check with `npm trust list`
+   that each package has one entry, naming `publish`.
+5. **PyPI** (owner of `affinidi_tdk_iota_core`): add a GitHub publisher with
+   environment `publish`, then remove the one naming `main`. PyPI allows
+   several, so add before you remove.
+6. **Resume:** `gh workflow enable nx-release.yaml`, then lift the merge hold.
+
+**The 8 `clients/python/*` PyPI publishers stay on `main`.** The `release` job
+runs in `environment: main` and publishes them with `poetry publish`, using the
+token it mints from PyPI. Moving them to `publish` breaks that mint, and the
+next push to `main` then tags nothing.
+
+Old release tags still carry the old workflow, which publishes from `main`; once
+`main` is no longer trusted on npm, those tags cannot publish.
 
 **About 2FA:** `npm trust` is a write operation, so npm requires two-factor
 authentication. The script runs npm with an inherited terminal, so just complete
@@ -86,7 +122,11 @@ single package non-interactively, pass a fresh code:
 `npm run tp:trust -- --only @affinidi-tdk/<name> --otp 123456` (OTP codes expire
 in ~30s, so `--otp` is only practical with `--only`). Any packages that fail
 (e.g. a cancelled/expired OTP) are listed at the end with a ready-to-run
-re-invocation; already-configured packages are skipped, so re-running is safe.
+re-invocation; packages already registered for the configured environment are
+skipped, so re-running is safe. A package that trusts another publisher (for
+example `environment=main`), or this publisher with other permissions, is not
+changed: `tp:trust` lists it as failed with the id to revoke (see the move from
+`main` above).
 
 > **Which npm is used?** `@semantic-release/npm` vendors an older `npm` under
 > `node_modules/.bin`, which `npm run` puts first on `PATH`. The script
@@ -100,7 +140,9 @@ re-invocation; already-configured packages are skipped, so re-running is safe.
 grant `stage publish` instead. CI then only *stages* a release and a maintainer
 must promote it with 2FA (via the CLI or npmjs.com) before it goes public. This
 changes the release flow (publishes no longer happen automatically on merge), so
-only use it if you want mandatory human approval per release.
+only use it if you want mandatory human approval per release. A package that
+already trusts this publisher with `publish` is listed as failed with its id:
+revoke that entry, then run `tp:trust -- --stage` again.
 
 ### Log out when you're done (important)
 
@@ -172,11 +214,13 @@ with an error. A new version comes from a release tag, not from a run on `main`.
 
 ## Recommended rollout
 
-1. Merge this PR (workflow + tag-only config).
-2. Run `npm run tp:trust` as an org owner (npm >= 12) to register all packages,
-   then `npm logout` to revoke the login token.
-3. Trigger a release and confirm packages publish via OIDC (provenance badge appears).
-4. Harden per package on npmjs.com: **"Require two-factor authentication and
+1. Do the cutover in **Moving from `environment=main`** above, in that order:
+   create `publish`, pause releases, merge, move the npm and PyPI publishers,
+   resume. Do not merge first and register later: the first tag push would
+   create `publish` with no rules, and `tp:trust` fails for every package that
+   still trusts `main`. Run `npm logout` once `tp:trust` succeeds.
+2. Trigger a release and confirm packages publish via OIDC (provenance badge appears).
+3. Harden per package on npmjs.com: **"Require two-factor authentication and
    disallow tokens"** (see above), then revoke the old `NPM_TOKEN` automation token.
 
 ## Adding a new package later
